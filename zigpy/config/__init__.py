@@ -57,6 +57,7 @@ from zigpy.config.validators import (
 import zigpy.types as t
 
 CONF_ADDITIONAL_ENDPOINTS = "additional_endpoints"
+CONF_BLOCKED_DEVICES = "blocked_devices"
 CONF_DATABASE = "database_path"
 CONF_DB_COMMIT_INTERVAL = "database_commit_interval"
 CONF_DEVICE = "device"
@@ -475,6 +476,9 @@ ZIGPY_SCHEMA = vol.Schema(
             vol.Any(int, float), vol.Range(min=0)
         ),
         vol.Optional(CONF_ADDITIONAL_ENDPOINTS, default=[]): [cv_simple_descriptor],
+        vol.Optional(CONF_BLOCKED_DEVICES, default=[]): vol.All(
+            [cv_eui64], vol.Coerce(frozenset)
+        ),
         vol.Optional(
             CONF_MAX_CONCURRENT_REQUESTS, default=CONF_MAX_CONCURRENT_REQUESTS_DEFAULT
         ): vol.All(int, vol.Range(min=0)),

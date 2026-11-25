@@ -119,10 +119,12 @@ class RouteBase:
     def packet_received(self, packet: t.ZigbeePacket) -> None:
         """A packet was received (in response to a ping)"""
         LOGGER.debug("Received packet for %s (%s) tsn %s (aps tsn %s)", self.device.nwk, self.name, packet.tsn, packet.data.value[0] if packet.data.value else None)
-        self.average_lqi = ((self.average_lqi * self.packages_received) + float(packet.lqi)) / (self.packages_received + 1)
+        # Not every radio reports a link quality with every packet
+        if packet.lqi is not None:
+            self.average_lqi = ((self.average_lqi * self.packages_received) + float(packet.lqi)) / (self.packages_received + 1)
+            self.last_lqi = packet.lqi
         self.packages_received += 1
         self.last_was_successful = True
-        self.last_lqi = packet.lqi
         self.consecutive_delivery_failures = 0
 
     @abstractmethod

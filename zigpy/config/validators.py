@@ -52,16 +52,23 @@ def cv_hex(value: int | str) -> int:
     return value
 
 
-def cv_eui64(value: str | t.EUI64) -> t.EUI64:
-    """Validate and coerce an IEEE (EUI64) address."""
+def cv_eui64(value: t.EUI64 | str) -> t.EUI64:
+    """Validate an IEEE address given as a colon-delimited (or plain) hex string."""
     if isinstance(value, t.EUI64):
         return value
 
+    message = (
+        f"invalid IEEE address {value!r}, expected a string like"
+        " '00:11:22:33:44:55:66:77' (quote it in YAML)"
+    )
+
+    if not isinstance(value, str):
+        raise vol.Invalid(message)
+
     try:
         return t.EUI64.convert(value)
-    # AssertionError: EUI64.convert asserts the parsed length is 8 bytes
-    except (ValueError, AttributeError, AssertionError) as err:
-        raise vol.Invalid(f"Invalid EUI64 address: {value!r}") from err
+    except (AssertionError, ValueError) as exc:
+        raise vol.Invalid(message) from exc
 
 
 def cv_key(key: list[int]) -> t.KeyData:
