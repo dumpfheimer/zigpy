@@ -893,6 +893,9 @@ async def test_relay_scan_keeps_the_first_relay_that_works(dev):
 
     async def ping(route):
         tried.append(route)
+        if route != [0x2222]:
+            # The device is heard meanwhile, so the silence is the relay's fault
+            dev.last_seen = (dev.last_seen or 0) + 1
         return route == [0x2222]
 
     with patch.object(dev, "ping_using_route_works", side_effect=ping):
@@ -980,3 +983,41 @@ async def test_failed_probe_is_not_repeated(dev):
         await dev.ping(route=dev._routing.direct_route)
 
     assert len(dev.application.send_packet.mock_calls) == 1
+
+
+async def test_silent_device_does_not_condemn_relays(dev):
+    """While nothing is heard from the device, unanswered relay probes say
+    nothing about the relays."""
+    app = dev.application
+    app.topology.neighbors = {}
+    add_router(app, 0x1111)
+    relay = dev._routing.relay_route
+
+    with patch.object(dev, "ping_using_route_works", AsyncMock(return_value=False)):
+        assert await relay.scan() is False
+
+    assert relay.bad_relays == {}
+
+
+async def test_acknowledged_direct_request_waits_longer_for_its_reply(dev):
+    """The device has an acknowledged direct request; it is given more time to
+    answer before the request is sent again."""
+    routing = dev._routing
+    routing.direct_route.last_was_successful = True
+    dev.application.send_packet.side_effect = None
+    seen = []
+
+    real_timeout = zigpy.device.asyncio_timeout
+
+    def spy(delay):
+        seen.append(delay)
+        return real_timeout(0.01)
+
+    with patch("zigpy.device.asyncio_timeout", spy), pytest.raises(
+        asyncio.TimeoutError
+    ):
+        await dev.request(
+            zha.PROFILE_ID, OnOff.cluster_id, 1, 3, 0x21, b"\x01\x21\x02", retries=0
+        )
+
+    assert zigpy.device.ACKED_DIRECT_REPLY_TIMEOUT in seen

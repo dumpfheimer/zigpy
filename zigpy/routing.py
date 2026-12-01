@@ -586,6 +586,8 @@ class RelayRoute(RouteBase):
             )
 
             for relay in candidates[:RELAY_SCAN_MAX_PROBES]:
+                heard_before = self.device.last_seen
+
                 if await self.device.ping_using_route_works([relay]):
                     LOGGER.debug(
                         "Relay %s works for %s", relay, self.device.nwk
@@ -595,7 +597,19 @@ class RelayRoute(RouteBase):
                     self.consecutive_delivery_failures = 0
                     return True
 
-                self.bad_relays[relay] = datetime.now(UTC)
+                # A probe without an answer only counts against the relay if
+                # the device was heard in the meantime. A device that says
+                # nothing at all (or whose replies do not get back to us) makes
+                # every relay look broken.
+                if self.device.last_seen != heard_before:
+                    self.bad_relays[relay] = datetime.now(UTC)
+                else:
+                    LOGGER.debug(
+                        "%s was not heard while probing relay %s: no verdict"
+                        " on the relay",
+                        self.device.nwk,
+                        relay,
+                    )
 
             LOGGER.debug("No working relay found for %s", self.device.nwk)
             return False
