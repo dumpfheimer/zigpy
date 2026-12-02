@@ -1918,6 +1918,7 @@ class ControllerApplication(zigpy.util.ListenableMixin, CreateTaskMixin, abc.ABC
             # timeouts, and replies update its state like any other send
             device._routing.tsn_route[sequence] = route
             device._routing.last_used_route = route
+            device._routing.last_used_at = datetime.now(UTC)
         elif isinstance(route, list):
             # A raw relay list (e.g. a topology candidate being verified) is no
             # route object, so nothing may be credited or blamed for it. Drop

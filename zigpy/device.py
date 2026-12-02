@@ -118,6 +118,11 @@ SLEEPY_HELD_REPLY_TIMEOUT = 10
 # A send that ends in "the parent's held copy expired" after at least this long
 # was really parked at the parent; anything quicker is an ordinary failure
 MIN_PARKED_SECONDS = 1.0
+
+# How long to wait for the reply to a request the device itself acknowledged
+# (a direct send). Replies were seen arriving 3-5 s late from a device whose
+# return path needed its own retries.
+ACKED_DIRECT_REPLY_TIMEOUT = 8
 # Some routers report a frame their sleeping child never collected as a route
 # error instead of an expiry. A broken route fails within about a second (MAC
 # retries), a parent's hold lasts several, so a route error for a sleepy
@@ -1654,9 +1659,25 @@ class ZigbeeDevice(BaseDevice):
                                 sequence,
                                 (loop.time() - send_started) * 1000,
                             )
+                            # A direct send is confirmed by the device's own
+                            # acknowledgement: it has the request. Sending it
+                            # again cannot help a reply that is slow on its
+                            # way back, it only makes the device process the
+                            # request twice, so wait longer for the reply.
+                            reply_timeout = timeout
+                            if (
+                                not ping
+                                and wake_deadline is None
+                                and self._routing.tsn_route.get(sequence)
+                                is self._routing.direct_route
+                            ):
+                                reply_timeout = max(
+                                    timeout, ACKED_DIRECT_REPLY_TIMEOUT
+                                )
+
                             self._routing.notify_sent(sequence)
                             self._requests_awaiting_reply.add(rsp_key)
-                            async with asyncio_timeout(timeout):
+                            async with asyncio_timeout(reply_timeout):
                                 return await future
                         except asyncio.TimeoutError as to:
                             self.notify_timeout(sequence)

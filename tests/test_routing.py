@@ -893,6 +893,9 @@ async def test_relay_scan_keeps_the_first_relay_that_works(dev):
 
     async def ping(route):
         tried.append(route)
+        if route != [0x2222]:
+            # The device is heard meanwhile, so the silence is the relay's fault
+            dev.last_seen = (dev.last_seen or 0) + 1
         return route == [0x2222]
 
     with patch.object(dev, "ping_using_route_works", side_effect=ping):
@@ -980,3 +983,146 @@ async def test_failed_probe_is_not_repeated(dev):
         await dev.ping(route=dev._routing.direct_route)
 
     assert len(dev.application.send_packet.mock_calls) == 1
+
+
+async def test_silent_device_does_not_condemn_relays(dev):
+    """While nothing is heard from the device, unanswered relay probes say
+    nothing about the relays."""
+    app = dev.application
+    app.topology.neighbors = {}
+    add_router(app, 0x1111)
+    relay = dev._routing.relay_route
+
+    with patch.object(dev, "ping_using_route_works", AsyncMock(return_value=False)):
+        assert await relay.scan() is False
+
+    assert relay.bad_relays == {}
+
+
+async def test_acknowledged_direct_request_waits_longer_for_its_reply(dev):
+    """The device has an acknowledged direct request; it is given more time to
+    answer before the request is sent again."""
+    routing = dev._routing
+    routing.direct_route.last_was_successful = True
+    dev.application.send_packet.side_effect = None
+    seen = []
+
+    real_timeout = zigpy.device.asyncio_timeout
+
+    def spy(delay):
+        seen.append(delay)
+        return real_timeout(0.01)
+
+    with patch("zigpy.device.asyncio_timeout", spy), pytest.raises(
+        asyncio.TimeoutError
+    ):
+        await dev.request(
+            zha.PROFILE_ID, OnOff.cluster_id, 1, 3, 0x21, b"\x01\x21\x02", retries=0
+        )
+
+    assert zigpy.device.ACKED_DIRECT_REPLY_TIMEOUT in seen
+
+
+def _adopt(relay_route, nwk, *, ago=timedelta(minutes=1)):
+    relay_route.relay = nwk
+    relay_route.relay_since = datetime.now(UTC) - ago
+    relay_route.last_was_successful = True
+
+
+def test_first_relay_failure_is_a_short_set_aside(dev):
+    """One failure sets a relay aside briefly, a second one for the full time."""
+    app = dev.application
+    app.topology.neighbors = {}
+    router = add_router(app, 0x1111)
+    relay = dev._routing.relay_route
+
+    _adopt(relay, router.nwk)
+    relay.notify_route_error(None)
+    assert relay._is_bad_relay(router.nwk)
+
+    # After the short time it is a candidate again
+    relay.bad_relays[router.nwk] -= zigpy.routing.BAD_RELAY_FIRST_TTL * 2
+    assert not relay._is_bad_relay(router.nwk)
+
+    # A second failure soon after counts fully
+    _adopt(relay, router.nwk)
+    relay.bad_relays[router.nwk] = datetime.now(UTC) - timedelta(minutes=5)
+    relay.notify_route_error(None)
+    relay.bad_relays[router.nwk] -= zigpy.routing.BAD_RELAY_FIRST_TTL * 2
+    assert relay._is_bad_relay(router.nwk)
+    relay.bad_relays[router.nwk] -= zigpy.routing.BAD_RELAY_TTL
+    assert not relay._is_bad_relay(router.nwk)
+
+
+def test_many_failing_paths_blame_the_device_not_the_relays(dev):
+    """Direct and two relays failing within minutes: the device receives badly,
+    so the relays stay candidates and the next search waits a little."""
+    app = dev.application
+    app.topology.neighbors = {}
+    first = add_router(app, 0x1111)
+    second = add_router(app, 0x2222)
+    routing = dev._routing
+    relay = routing.relay_route
+
+    routing.tsn_route[1] = routing.direct_route
+    routing.notify_route_error(1)
+
+    _adopt(relay, first.nwk)
+    relay.notify_route_error(None)
+    assert first.nwk in relay.bad_relays
+
+    _adopt(relay, second.nwk)
+    relay.notify_route_error(None)
+
+    assert relay.relay is None
+    assert relay.bad_relays == {}
+    assert relay.relay_strikes == {}
+    assert not relay.scan_due()
+    assert relay.scan_due(datetime.now(UTC) + zigpy.routing.DEVICE_FAULT_SCAN_DELAY)
+    assert set(relay.candidates()) == {first.nwk, second.nwk}
+
+
+def test_old_path_failures_do_not_blame_the_device(dev):
+    app = dev.application
+    app.topology.neighbors = {}
+    router = add_router(app, 0x1111)
+    routing = dev._routing
+    relay = routing.relay_route
+
+    old = datetime.now(UTC) - zigpy.routing.DEVICE_FAULT_WINDOW * 2
+    routing.recent_path_failures = {"direct": old, t.NWK(0x2222): old}
+
+    _adopt(relay, router.nwk)
+    relay.notify_route_error(None)
+
+    assert router.nwk in relay.bad_relays
+    assert list(routing.recent_path_failures) == [router.nwk]
+
+
+def test_unattributed_failure_right_after_adoption_is_ignored(dev):
+    """A route failure report arriving just after a relay was adopted belongs
+    to a frame sent over the previous path."""
+    app = dev.application
+    app.topology.neighbors = {}
+    router = add_router(app, 0x1111)
+    routing = dev._routing
+    relay = routing.relay_route
+
+    _adopt(relay, router.nwk, ago=timedelta(milliseconds=35))
+    routing.last_used_route = relay
+    routing.last_used_at = datetime.now(UTC)
+    routing.notify_source_route_failure()
+    assert relay.relay == router.nwk
+    assert relay.is_usable()
+
+    # Nothing was sent over the relay for a while: nothing of ours failed
+    _adopt(relay, router.nwk)
+    routing.last_used_at = datetime.now(UTC) - timedelta(minutes=1)
+    routing.notify_source_route_failure()
+    assert relay.relay == router.nwk
+
+    # A frame sent just now over an established relay: the relay is charged
+    routing.last_used_at = datetime.now(UTC)
+    routing.notify_source_route_failure()
+    assert relay.relay is None
+    assert router.nwk in relay.bad_relays

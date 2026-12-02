@@ -88,8 +88,24 @@ DIRECT_REPROBE_MAX = timedelta(minutes=30)
 RELAY_SCAN_INTERVAL = timedelta(minutes=30)
 RELAY_SCAN_RETRY = timedelta(minutes=2)
 RELAY_SCAN_MAX_PROBES = 3
-# A relay that failed for a device is not tried again for that device this long
+# A relay that failed for a device is not tried again for that device this
+# long: briefly after a first failure (one lost frame proves little), for the
+# full time when it fails again within BAD_RELAY_TTL
+BAD_RELAY_FIRST_TTL = timedelta(minutes=2)
 BAD_RELAY_TTL = timedelta(minutes=30)
+# A route failure that carries no request of ours is charged to the relay in
+# use. Not when that relay was adopted this recently (the report belongs to a
+# frame sent over the previous path), nor when nothing was sent over it for
+# this long (nothing of ours can have failed)
+RELAY_ADOPTION_GRACE = timedelta(seconds=1.5)
+UNATTRIBUTED_FAILURE_MAX_AGE = timedelta(seconds=5)
+# When this many different paths to one device (the direct link counts as one)
+# fail within this window, what they have in common is the device: it is
+# receiving badly. The relays are then not blamed, and the next relay search
+# waits a little for the device to recover.
+DEVICE_FAULT_PATHS = 3
+DEVICE_FAULT_WINDOW = timedelta(minutes=3)
+DEVICE_FAULT_SCAN_DELAY = timedelta(seconds=30)
 
 # A device that acknowledges this many direct pings in a row at radio level
 # without answering any of them is reported as probably stuck
@@ -185,6 +201,12 @@ class DirectRoute(RouteBase):
         # level: the link is proven without waiting for a reply.
         self.last_was_successful = True
         self.consecutive_delivery_failures = 0
+
+    def notify_route_error(self, tsn):
+        super().notify_route_error(tsn)
+        routing = getattr(self.device, "_routing", None)
+        if isinstance(routing, DeviceRouting):
+            routing.note_path_failure("direct")
 
     def notify_timeout(self, tsn):
         # The device acknowledged the frame (otherwise the send itself would
@@ -423,7 +445,11 @@ class RelayRoute(RouteBase):
     def __init__(self, device: zigpy.device.Device, name: str) -> None:
         super().__init__(device, name)
         self.relay: t.NWK | None = None
+        # relay -> when it was set aside, and how often in a row
         self.bad_relays: dict[t.NWK, datetime] = {}
+        self.relay_strikes: dict[t.NWK, int] = {}
+        # When the current relay was adopted
+        self.relay_since: datetime | None = None
         self.next_scan_at: datetime = datetime.now(UTC)
         self.scan_in_flight: bool = False
         # relay -> (LQI relay<->device or None, LQI coordinator<->relay) as
@@ -458,21 +484,62 @@ class RelayRoute(RouteBase):
         added = self.bad_relays.get(relay)
         if added is None:
             return False
-        if datetime.now(UTC) - added > BAD_RELAY_TTL:
+        ttl = (
+            BAD_RELAY_TTL
+            if self.relay_strikes.get(relay, 1) > 1
+            else BAD_RELAY_FIRST_TTL
+        )
+        if datetime.now(UTC) - added > ttl:
             del self.bad_relays[relay]
             return False
         return True
 
+    def _set_aside(self, relay: t.NWK) -> None:
+        """Do not use ``relay`` for this device for a while."""
+        now = datetime.now(UTC)
+        previous = self.bad_relays.get(relay)
+        if previous is not None and now - previous > BAD_RELAY_TTL:
+            self.relay_strikes.pop(relay, None)
+        self.relay_strikes[relay] = self.relay_strikes.get(relay, 0) + 1
+        self.bad_relays[relay] = now
+
+    def forgive(self, since: datetime) -> None:
+        """Take back the verdicts on relays set aside since ``since``."""
+        for relay, added in list(self.bad_relays.items()):
+            if added >= since:
+                del self.bad_relays[relay]
+                strikes = self.relay_strikes.get(relay, 0) - 1
+                if strikes > 0:
+                    self.relay_strikes[relay] = strikes
+                else:
+                    self.relay_strikes.pop(relay, None)
+
     def _drop_relay(self) -> None:
         if self.relay is None:
             return
-        LOGGER.debug(
-            "Relay %s no longer works for %s", self.relay, self.device.nwk
-        )
-        self.bad_relays[self.relay] = datetime.now(UTC)
-        self.relay = None
+
+        relay, self.relay, self.relay_since = self.relay, None, None
+        now = datetime.now(UTC)
+        routing = getattr(self.device, "_routing", None)
+
+        if isinstance(routing, DeviceRouting) and routing.note_path_failure(relay):
+            # Several paths failed together: the device is the common part
+            LOGGER.debug(
+                "Relay %s failed for %s like %d other path(s) within %s:"
+                " the device is receiving badly, not blaming the relays",
+                relay,
+                self.device.nwk,
+                len(routing.recent_path_failures) - 1,
+                DEVICE_FAULT_WINDOW,
+            )
+            self.forgive(now - DEVICE_FAULT_WINDOW)
+            self.next_scan_at = now + DEVICE_FAULT_SCAN_DELAY
+            return
+
+        LOGGER.debug("Relay %s no longer works for %s", relay, self.device.nwk)
+        self._set_aside(relay)
         # Look for a replacement soon instead of at the next regular scan
-        self.next_scan_at = datetime.now(UTC)
+        self.next_scan_at = now
 
     def candidates(self) -> list[t.NWK]:
         """Routers that could relay to this device, most promising first.
@@ -586,16 +653,31 @@ class RelayRoute(RouteBase):
             )
 
             for relay in candidates[:RELAY_SCAN_MAX_PROBES]:
+                heard_before = self.device.last_seen
+
                 if await self.device.ping_using_route_works([relay]):
                     LOGGER.debug(
                         "Relay %s works for %s", relay, self.device.nwk
                     )
                     self.relay = relay
+                    self.relay_since = datetime.now(UTC)
                     self.last_was_successful = True
                     self.consecutive_delivery_failures = 0
                     return True
 
-                self.bad_relays[relay] = datetime.now(UTC)
+                # A probe without an answer only counts against the relay if
+                # the device was heard in the meantime. A device that says
+                # nothing at all (or whose replies do not get back to us) makes
+                # every relay look broken.
+                if self.device.last_seen != heard_before:
+                    self._set_aside(relay)
+                else:
+                    LOGGER.debug(
+                        "%s was not heard while probing relay %s: no verdict"
+                        " on the relay",
+                        self.device.nwk,
+                        relay,
+                    )
 
             LOGGER.debug("No working relay found for %s", self.device.nwk)
             return False
@@ -651,6 +733,9 @@ class DeviceRouting:
         # attribute asynchronous SOURCE_ROUTE_FAILURE network statuses, which
         # carry no TSN (see notify_source_route_failure)
         self.last_used_route: RouteBase | None = None
+        self.last_used_at: datetime | None = None
+        # path ("direct" or the relay's address) -> when it last failed
+        self.recent_path_failures: dict[object, datetime] = {}
         self.packages_received: int = 0
         self.next_hop: zigpy.device.Device | None = None
         # Routes already used by the attempts of the request with a given TSN,
@@ -1005,6 +1090,7 @@ class DeviceRouting:
         """Record ``route`` as the one carrying ``tsn`` and build it."""
         self.tsn_route[tsn] = route
         self.last_used_route = route
+        self.last_used_at = datetime.now(UTC)
         ret = route.build_route(tsn, ping, attempt, max_attempts)
         LOGGER.debug(
             "Using %s route %s for %s (attempt %s of %s)",
@@ -1015,6 +1101,21 @@ class DeviceRouting:
             max_attempts,
         )
         return ret
+
+    def note_path_failure(self, path: object) -> bool:
+        """Record that ``path`` to the device failed.
+
+        Returns whether so many different paths have failed recently that the
+        device itself, not the paths, must be the problem.
+        """
+        now = datetime.now(UTC)
+        self.recent_path_failures[path] = now
+        self.recent_path_failures = {
+            p: at
+            for p, at in self.recent_path_failures.items()
+            if now - at <= DEVICE_FAULT_WINDOW
+        }
+        return len(self.recent_path_failures) >= DEVICE_FAULT_PATHS
 
     def notify_source_route_failure(self) -> None:
         """The mesh reported SOURCE_ROUTE_FAILURE toward this device.
@@ -1029,6 +1130,28 @@ class DeviceRouting:
         route = self.last_used_route
         if route is None or route in (self.direct_route, self.automatic_route):
             return
+
+        if route is self.relay_route:
+            now = datetime.now(UTC)
+            since = self.relay_route.relay_since
+            if since is not None and now - since < RELAY_ADOPTION_GRACE:
+                LOGGER.debug(
+                    "Source route failure for %s right after adopting relay %s:"
+                    " it belongs to an earlier path, ignored",
+                    self.device.nwk,
+                    self.relay_route.relay,
+                )
+                return
+            if (
+                self.last_used_at is None
+                or now - self.last_used_at > UNATTRIBUTED_FAILURE_MAX_AGE
+            ):
+                LOGGER.debug(
+                    "Source route failure for %s although nothing was sent to it"
+                    " recently, ignored",
+                    self.device.nwk,
+                )
+                return
 
         LOGGER.debug(
             "Source route failure for %s: demoting %s route",
