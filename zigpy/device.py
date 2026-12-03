@@ -1489,6 +1489,7 @@ class ZigbeeDevice(BaseDevice):
         route: list[t.NWK] | DeviceRouting | zigpy.routing.RouteBase | None = None,
         wake_timeout: float | None = None,
         keep_parked: bool = False,
+        force_route_discovery: bool = False,
         **kwargs,
     ):
         """Send a request to the device and wait for its reply.
@@ -1592,10 +1593,13 @@ class ZigbeeDevice(BaseDevice):
             # route (silent/unknown devices), the ENABLE_ROUTE_DISCOVERY APS
             # option -- which bellows sets on every unicast -- already triggers
             # discovery on demand at no extra broadcast cost.
-            force_route_discovery=(
-                bool(ping)
-                and attempt == max_attempts - 1
-                and self._routing.believed_reachable()
+            force_route_discovery=bool(ping)
+            and (
+                force_route_discovery
+                or (
+                    attempt == max_attempts - 1
+                    and self._routing.believed_reachable()
+                )
             ),
             ping=ping,
             route=route,
@@ -2370,6 +2374,41 @@ class ZigbeeDevice(BaseDevice):
                     "Ping to %s failed using route %s: %r", self.nwk, route, exc
                 )
         return False
+
+    async def repair_return_path(self) -> bool:
+        """Send one ping with forced route discovery and no route of our own.
+
+        The coordinator's route request reaches the device as a broadcast and
+        gives it a route back to the coordinator, which a device that
+        acknowledges frames but no longer answers has most likely lost.
+        Never raises.
+        """
+        tsn = self.get_sequence()
+        _, param_types = zdo_t.CLUSTERS[zdo_t.ZDOCmd.IEEE_addr_req]
+        zdo_payload = bytes([tsn]) + t.serialize([self.nwk, 0, 0], param_types)
+        try:
+            await self.request(
+                profile=0x0000,
+                cluster=zdo_t.ZDOCmd.IEEE_addr_req,
+                src_ep=0,
+                dst_ep=0,
+                sequence=tsn,
+                data=zdo_payload,
+                expect_reply=True,
+                ask_for_ack=True,
+                priority=t.PacketPriority.LOW,
+                ping=True,
+                route=self._routing.automatic_route,
+                retries=0,
+                force_route_discovery=True,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.debug("Return path repair for %s got no answer: %r", self.nwk, exc)
+            return False
+        LOGGER.debug("Return path repair for %s was answered", self.nwk)
+        return True
 
     async def request_rejoin(self) -> None:
         """Ask the device to leave the network and immediately rejoin.

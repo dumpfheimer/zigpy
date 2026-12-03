@@ -2,7 +2,7 @@
 
 import asyncio
 from datetime import UTC, datetime, timedelta
-from unittest.mock import AsyncMock, PropertyMock, patch
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import pytest
 
@@ -959,6 +959,8 @@ def test_failed_relay_is_dropped_for_this_device_only(dev):
 def test_silent_device_is_reported(dev, caplog):
     """A device that acknowledges direct pings but never answers is stuck."""
     routing = dev._routing
+    dev.repair_return_path = MagicMock(return_value=None)
+    dev.create_task = MagicMock()
 
     for tsn in (1, 2):
         routing.tsn_route[tsn] = routing.direct_route
@@ -1126,3 +1128,41 @@ def test_unattributed_failure_right_after_adoption_is_ignored(dev):
     routing.notify_source_route_failure()
     assert relay.relay is None
     assert router.nwk in relay.bad_relays
+
+
+def test_unanswered_acked_direct_sends_trigger_a_return_path_repair(dev):
+    """A device that acks direct sends but stays silent gets a route request."""
+    routing = dev._routing
+    dev.repair_return_path = MagicMock(return_value=None)
+    dev.create_task = MagicMock()
+
+    def unanswered(tsn):
+        routing.tsn_route[tsn] = routing.direct_route
+        routing.notify_timeout(tsn)
+
+    unanswered(1)
+    assert dev.create_task.call_count == 0
+    unanswered(2)
+    assert dev.create_task.call_count == 1
+
+    # Not again within the interval
+    unanswered(3)
+    assert dev.create_task.call_count == 1
+    routing.last_return_path_repair -= zigpy.routing.RETURN_PATH_REPAIR_INTERVAL
+    unanswered(4)
+    assert dev.create_task.call_count == 2
+
+    # Hearing the device starts the count again
+    routing.last_return_path_repair = None
+    routing.notify_seen()
+    unanswered(5)
+    assert dev.create_task.call_count == 2
+
+
+def test_unanswered_relayed_sends_do_not_trigger_a_repair(dev):
+    routing = dev._routing
+    dev.create_task = MagicMock()
+    for tsn in (1, 2, 3):
+        routing.tsn_route[tsn] = routing.automatic_route
+        routing.notify_timeout(tsn)
+    assert dev.create_task.call_count == 0

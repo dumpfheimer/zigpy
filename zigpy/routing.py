@@ -111,6 +111,14 @@ DEVICE_FAULT_SCAN_DELAY = timedelta(seconds=30)
 # without answering any of them is reported as probably stuck
 SILENT_PING_WARNING = 2
 
+# A device that acknowledges direct sends but sends nothing back has most
+# likely lost its own route to the coordinator. A route request sent by the
+# coordinator hands it a new one. After this many unanswered acknowledged
+# sends in a row (with nothing heard from the device in between) one request
+# with forced route discovery is sent, at most once per interval.
+RETURN_PATH_REPAIR_THRESHOLD = 2
+RETURN_PATH_REPAIR_INTERVAL = timedelta(seconds=60)
+
 
 class RouteBase:
     """Base class for route generation"""
@@ -726,6 +734,10 @@ class DeviceRouting:
         # Direct pings in a row that the device acknowledged at radio level
         # but did not answer (see notify_timeout)
         self.silent_pings: int = 0
+        # Acknowledged direct sends in a row without a reply, with nothing
+        # heard from the device in between (see RETURN_PATH_REPAIR_THRESHOLD)
+        self.unanswered_acked_sends: int = 0
+        self.last_return_path_repair: datetime | None = None
         self.tsn_route: dict[int, RouteBase] = {}
         self.last_ping_route: RouteBase | None = None
         self.last_ping_tsn: int | None = None
@@ -950,6 +962,7 @@ class DeviceRouting:
         either turns this into a tight re-converge/re-ping loop that starves the
         rest of the network.
         """
+        self.unanswered_acked_sends = 0
         if self.ping_backoff > PING_BACKOFF_BASE:
             LOGGER.debug(
                 "Resetting ping backoff for %s (heard from device)", self.device.nwk
@@ -1198,6 +1211,10 @@ class DeviceRouting:
         if packet_route is not None:
             packet_route.notify_timeout(tsn)
 
+        if packet_route is self.direct_route:
+            self.unanswered_acked_sends += 1
+            self._maybe_repair_return_path()
+
         # A direct ping only gets this far when the device acknowledged the
         # frame at radio level. A device that keeps doing that without ever
         # answering is not a routing problem: it is stuck.
@@ -1211,6 +1228,29 @@ class DeviceRouting:
                     self.device.nwk,
                     self.silent_pings,
                 )
+
+    def return_path_repair_due(self, now: datetime | None = None) -> bool:
+        if self.unanswered_acked_sends < RETURN_PATH_REPAIR_THRESHOLD:
+            return False
+        now = now or datetime.now(UTC)
+        return (
+            self.last_return_path_repair is None
+            or now - self.last_return_path_repair >= RETURN_PATH_REPAIR_INTERVAL
+        )
+
+    def _maybe_repair_return_path(self) -> None:
+        if not self.return_path_repair_due():
+            return
+        self.last_return_path_repair = datetime.now(UTC)
+        LOGGER.debug(
+            "%s acknowledged the last %d direct sends without answering:"
+            " sending a route request so it can find its way back",
+            self.device.nwk,
+            self.unanswered_acked_sends,
+        )
+        self.device.create_task(
+            self.device.repair_return_path(), name="repair_return_path"
+        )
 
     def notify_reply(self, tsn: int, packet: t.ZigbeePacket) -> None:
         """A reply to a request we sent arrived; credit the route used for ``tsn``.
