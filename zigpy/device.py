@@ -1984,6 +1984,7 @@ class ZigbeeDevice(BaseDevice):
         # Hearing from the device resets its ping backoff so a reconnected
         # device is re-probed and re-routed promptly.
         self._routing.notify_seen()
+        self._routing.stats_call("heard", packet.lqi, packet.rssi)
 
         # ... and releases requests held back until a sleepy device is awake
         self._notify_heard()
@@ -2219,6 +2220,7 @@ class ZigbeeDevice(BaseDevice):
         # A fresh route record supersedes any demotion earned by the previous
         # (possibly stale) relay list
         self._routing.notify_relays_updated()
+        self._routing.stats_call("route_record", relays)
         self.listener_event("device_relays_updated", relays)
 
     def __getitem__(self, key):
@@ -2405,9 +2407,8 @@ class ZigbeeDevice(BaseDevice):
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001
-            LOGGER.debug("Return path repair for %s got no answer: %r", self.nwk, exc)
+            LOGGER.debug("Return path repair ping to %s failed: %r", self.nwk, exc)
             return False
-        LOGGER.debug("Return path repair for %s was answered", self.nwk)
         return True
 
     async def request_rejoin(self) -> None:

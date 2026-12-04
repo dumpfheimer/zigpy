@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 
 import zigpy.config as conf
 import zigpy.device
+import zigpy.route_stats
 import zigpy.types as t
 
 LOGGER = logging.getLogger(__name__)
@@ -833,8 +834,22 @@ class DeviceRouting:
             self.direct_probe_backoff * 2, DIRECT_REPROBE_MAX
         )
 
+    def stats_call(self, what: str, *args) -> None:
+        """Pass an event to the application's route statistics, if it has any.
+
+        Statistics must never get in the way of routing, so nothing raised in
+        there is let through."""
+        stats = getattr(self.device.application, "route_stats", None)
+        if not isinstance(stats, zigpy.route_stats.RouteStats):
+            return
+        try:
+            getattr(stats, what)(self.device, *args)
+        except Exception:  # noqa: BLE001
+            LOGGER.debug("Route statistics failed in %s", what, exc_info=True)
+
     def notify_sent(self, tsn: int) -> None:
         """The radio confirmed that the frame with ``tsn`` was sent."""
+        self.stats_call("confirmed", tsn)
         route = self.tsn_route.get(tsn)
         if route is None:
             return
@@ -845,6 +860,7 @@ class DeviceRouting:
     def notify_no_fault(self, tsn: int) -> None:
         """The send with ``tsn`` ended without saying anything about its route
         (the radio was busy, or the destination itself was unavailable)."""
+        self.stats_call("forget", tsn)
         self.tsn_route.pop(tsn, None)
 
     def request_candidates(self) -> list[RouteBase]:
@@ -1195,6 +1211,7 @@ class DeviceRouting:
     def notify_route_error(self, tsn: int) -> None:
         """The path used for ``tsn`` failed (see RouteBase.notify_route_error)."""
         LOGGER.debug("Received route error for %s tsn %s", self.device.nwk, tsn)
+        self.stats_call("route_error", tsn)
 
         # Pop: the send is over, and a retry re-records its route. A leftover
         # entry would be credited or blamed by a later send that reuses this
@@ -1205,6 +1222,7 @@ class DeviceRouting:
 
     def notify_timeout(self, tsn: int) -> None:
         LOGGER.debug("Received timeout for %s tsn %s", self.device.nwk, tsn)
+        self.stats_call("timed_out", tsn)
 
         # Pop, as in notify_route_error
         packet_route = self.tsn_route.pop(tsn, None)
@@ -1249,7 +1267,17 @@ class DeviceRouting:
             self.unanswered_acked_sends,
         )
         self.device.create_task(
-            self.device.repair_return_path(), name="repair_return_path"
+            self._repair_return_path(), name="repair_return_path"
+        )
+
+    async def _repair_return_path(self) -> None:
+        # Logged here so the result shows up next to the trigger
+        answered = await self.device.repair_return_path()
+        self.stats_call("repair", answered)
+        LOGGER.debug(
+            "Return path repair for %s %s",
+            self.device.nwk,
+            "was answered" if answered else "got no answer",
         )
 
     def notify_reply(self, tsn: int, packet: t.ZigbeePacket) -> None:
@@ -1262,6 +1290,8 @@ class DeviceRouting:
         must never be used for this lookup. Ping replies are credited through
         here too -- ``tsn_route`` holds ``last_ping_route`` for ping TSNs.
         """
+        self.stats_call("answered", tsn)
+
         if tsn == self.last_ping_tsn:
             LOGGER.debug("Received ping reply from %s tsn %s", self.device.nwk, tsn)
             self.silent_pings = 0

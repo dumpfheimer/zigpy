@@ -1,6 +1,7 @@
 """Tests for route quality attribution in zigpy.routing."""
 
 import asyncio
+import logging
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
@@ -1133,8 +1134,8 @@ def test_unattributed_failure_right_after_adoption_is_ignored(dev):
 def test_unanswered_acked_direct_sends_trigger_a_return_path_repair(dev):
     """A device that acks direct sends but stays silent gets a route request."""
     routing = dev._routing
-    dev.repair_return_path = MagicMock(return_value=None)
-    dev.create_task = MagicMock()
+    dev.repair_return_path = AsyncMock(return_value=True)
+    dev.create_task = MagicMock(side_effect=lambda coro, name=None: coro.close())
 
     def unanswered(tsn):
         routing.tsn_route[tsn] = routing.direct_route
@@ -1166,3 +1167,10 @@ def test_unanswered_relayed_sends_do_not_trigger_a_repair(dev):
         routing.tsn_route[tsn] = routing.automatic_route
         routing.notify_timeout(tsn)
     assert dev.create_task.call_count == 0
+
+
+async def test_return_path_repair_result_is_logged_by_routing(dev, caplog):
+    dev.repair_return_path = AsyncMock(return_value=False)
+    with caplog.at_level(logging.DEBUG, logger="zigpy.routing"):
+        await dev._routing._repair_return_path()
+    assert "got no answer" in caplog.text

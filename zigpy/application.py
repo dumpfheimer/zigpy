@@ -30,6 +30,7 @@ import zigpy.exceptions
 import zigpy.group
 import zigpy.listeners
 import zigpy.routing
+import zigpy.route_stats
 import zigpy.ota
 import zigpy.profiles
 from zigpy.routing import DeviceRouting, RouteBase
@@ -101,6 +102,8 @@ class ControllerApplication(zigpy.util.ListenableMixin, CreateTaskMixin, abc.ABC
         self._blocked_device_nwks: dict[t.NWK, tuple[t.EUI64, float]] = {}
         self._blocked_device_last_leave: dict[t.EUI64, float] = {}
         self._dblistener = None
+        # What happened on which path to which device (see zigpy.route_stats)
+        self.route_stats = zigpy.route_stats.RouteStats(self)
         self._groups = zigpy.group.Groups(self)
         self._send_sequence = 0
         self._tasks: set[asyncio.Future[Any]] = set()
@@ -363,6 +366,7 @@ class ControllerApplication(zigpy.util.ListenableMixin, CreateTaskMixin, abc.ABC
             await self.connect()
             await self.initialize(auto_form=auto_form)
             self.create_task(self._run_ping_loop())
+            self.create_task(self._save_route_stats_loop())
         except Exception as e:  # noqa: BLE001
             await self.shutdown(db=False)
 
@@ -574,6 +578,27 @@ class ControllerApplication(zigpy.util.ListenableMixin, CreateTaskMixin, abc.ABC
         finally:
             routing.ping_attempts += 1
             routing.ping_in_flight = False
+
+    def _save_route_stats(self) -> None:
+        path = zigpy.route_stats.stats_path(self.config[conf.CONF_DATABASE])
+        if path is not None:
+            self.route_stats.save(path)
+
+    async def _save_route_stats_loop(self) -> None:
+        """Write the route statistics to their file every few minutes."""
+        if zigpy.route_stats.stats_path(self.config[conf.CONF_DATABASE]) is None:
+            return
+
+        while True:
+            await asyncio.sleep(zigpy.route_stats.SAVE_INTERVAL)
+            try:
+                await asyncio.get_running_loop().run_in_executor(
+                    None, self._save_route_stats
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001
+                LOGGER.debug("Could not write the route statistics", exc_info=True)
 
     async def _run_ping_loop(self) -> None:
         """Keep the background ping loop alive.
@@ -1939,6 +1964,8 @@ class ControllerApplication(zigpy.util.ListenableMixin, CreateTaskMixin, abc.ABC
         # result, so the network-wide broadcast would be wasted on it
         if force_route_discovery and ping and packet_route is None:
             tx_options |= t.TransmitOptions.FORCE_ROUTE_DISCOVERY
+
+        self.route_stats.sent(device, sequence, packet_route)
 
         while True:
             try:
