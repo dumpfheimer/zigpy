@@ -1242,6 +1242,23 @@ class Time(Cluster):
     def handle_read_attribute_dst_shift(self, snapshot: TimeSnapshot) -> t.int32s:
         return snapshot.dst_shift
 
+    # How long a device may trust the time it was just given before asking
+    # again. Without these two a device that asks for them only learns that
+    # they are unsupported (seen live: a lamp reading both by broadcast every
+    # hour, each time setting off a network-wide storm of replies).
+    VALID_FOR: Final = 24 * 60 * 60
+
+    def handle_read_attribute_last_set_time(self, snapshot: TimeSnapshot) -> t.UTCTime:
+        # The host clock is kept in sync continuously
+        return snapshot.time
+
+    def handle_read_attribute_valid_until_time(
+        self, snapshot: TimeSnapshot
+    ) -> t.UTCTime:
+        if snapshot.time == t.UTCTime.INVALID:
+            return t.UTCTime(t.UTCTime.INVALID)
+        return t.UTCTime(min(int(snapshot.time) + self.VALID_FOR, t.UTCTime.INVALID - 1))
+
     # For backwards compatibility
     TimeStatus: Final = TimeStatus
 

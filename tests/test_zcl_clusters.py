@@ -700,6 +700,24 @@ async def test_time_cluster_status(valid_clock, app_mock):
     assert values[5] == 0
 
 
+@pytest.mark.parametrize("valid_clock", [True, False])
+async def test_time_cluster_validity(valid_clock, app_mock):
+    """A device asking how long the time can be trusted gets an answer."""
+    ep = MagicMock()
+    ep.device.application = app_mock
+    cluster = Time(ep)
+    now = datetime(2026 if valid_clock else 1999, 7, 15, tzinfo=UTC)
+    with patch("zigpy.zcl.clusters.general.datetime", wraps=datetime) as clock:
+        clock.now.return_value = now
+        response = await read_attributes(cluster, [0, 8, 9])
+    values = {record.attrid: record.value.value for record in response.status_records}
+    if valid_clock:
+        assert values[8] == values[0]
+        assert values[9] == values[0] + Time.VALID_FOR
+    else:
+        assert values[8] == values[9] == types.UTCTime.INVALID
+
+
 def test_snapshot_unbounded_dst():
     class PermanentDST(tzinfo):
         def utcoffset(self, value):
