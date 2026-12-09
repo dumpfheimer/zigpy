@@ -2622,6 +2622,9 @@ async def test_request_retry_failure(app) -> None:
     """Test retry logic when all attempts fail."""
     dev = app.add_device(nwk=0x1234, ieee=t.EUI64.convert("aa:bb:cc:dd:ee:ff:00:11"))
     dev.node_desc = make_node_desc()
+    # Heard recently: a silent router's sends would go out without route
+    # discovery after the first one
+    dev.last_seen = datetime.now(UTC)
 
     ep = dev.add_endpoint(1)
     ep.status = endpoint.Status.ZDO_INIT

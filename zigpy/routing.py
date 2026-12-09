@@ -40,6 +40,20 @@ DELIVERY_FAILURE_THRESHOLD = 2
 # is treated as probably offline; any received traffic re-enables discovery.
 DISCOVERY_OFFLINE_AFTER = timedelta(minutes=5)
 
+# An always-on device that has not been heard for this long is treated as
+# switched off: frames the coordinator routes itself are sent without route
+# discovery, because every such send otherwise floods the network with a search
+# nobody answers (seen on air: one flood every 20 s for two unpowered devices).
+# One send per SILENT_DISCOVERY_INTERVAL still searches, in case the device
+# came back somewhere without announcing itself. Hearing anything from the
+# device ends this at once.
+SILENT_DEVICE_AFTER = timedelta(hours=1)
+# A battery device is quiet for hours by design and its parent answers the
+# search for it, so it gets a much longer allowance before the same applies
+# (dead battery, or it left with its parent)
+SILENT_SLEEPY_DEVICE_AFTER = timedelta(hours=24)
+SILENT_DISCOVERY_INTERVAL = timedelta(hours=6)
+
 # Minimum time between targeted topology scans of a single device. A scan is
 # several ZDO round-trips, and Topology.scan() preempts whatever scan is
 # already running -- including the global periodic one -- so targeted scans
@@ -739,6 +753,11 @@ class DeviceRouting:
         # heard from the device in between (see RETURN_PATH_REPAIR_THRESHOLD)
         self.unanswered_acked_sends: int = 0
         self.last_return_path_repair: datetime | None = None
+
+        # Route discovery for a device that stays silent (see
+        # SILENT_DEVICE_AFTER)
+        self.last_silent_discovery: datetime | None = None
+        self.silent_logged: bool = False
         self.tsn_route: dict[int, RouteBase] = {}
         self.last_ping_route: RouteBase | None = None
         self.last_ping_tsn: int | None = None
@@ -987,6 +1006,47 @@ class DeviceRouting:
         soonest = datetime.now(UTC) + PING_BACKOFF_BASE
         if soonest < self.next_ping_at:
             self.next_ping_at = soonest
+
+    def route_discovery_allowed(self, now: datetime | None = None) -> bool:
+        """Whether a frame the coordinator routes itself may start a route
+        discovery. Called once per such send; granting the periodic search for
+        a silent device counts as using it."""
+        device = self.device
+
+        silent_after = (
+            SILENT_DEVICE_AFTER
+            if getattr(device, "should_maintain_route", False)
+            else SILENT_SLEEPY_DEVICE_AFTER
+        )
+
+        now = now or datetime.now(UTC)
+        last_seen = device.last_seen
+
+        if (
+            last_seen is not None
+            and now.timestamp() - last_seen < silent_after.total_seconds()
+        ):
+            self.silent_logged = False
+            return True
+
+        if not self.silent_logged:
+            self.silent_logged = True
+            LOGGER.debug(
+                "%s has not been heard for over %s: sends to it no longer start"
+                " a route discovery, except one every %s",
+                device.nwk,
+                silent_after,
+                SILENT_DISCOVERY_INTERVAL,
+            )
+
+        if (
+            self.last_silent_discovery is None
+            or now - self.last_silent_discovery >= SILENT_DISCOVERY_INTERVAL
+        ):
+            self.last_silent_discovery = now
+            return True
+
+        return False
 
     def believed_reachable(self) -> bool:
         """Whether we've heard from the device recently enough to justify route

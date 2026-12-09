@@ -605,6 +605,9 @@ class TransmitOptions(enum.Flag):
     ACK = 1 << 0
     APS_Encryption = 1 << 1
     FORCE_ROUTE_DISCOVERY = 1 << 2
+    # The radio must not start a route discovery (a network-wide broadcast) for
+    # this frame when it has no route: the send just fails
+    NO_ROUTE_DISCOVERY = 1 << 3
 
 
 class PacketPriority(enum.IntEnum):

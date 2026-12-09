@@ -1964,6 +1964,12 @@ class ControllerApplication(zigpy.util.ListenableMixin, CreateTaskMixin, abc.ABC
         # result, so the network-wide broadcast would be wasted on it
         if force_route_discovery and ping and packet_route is None:
             tx_options |= t.TransmitOptions.FORCE_ROUTE_DISCOVERY
+        elif packet_route is None:
+            routing = getattr(device, "_routing", None)
+            if isinstance(routing, DeviceRouting) and (
+                not routing.route_discovery_allowed()
+            ):
+                tx_options |= t.TransmitOptions.NO_ROUTE_DISCOVERY
 
         self.route_stats.sent(device, sequence, packet_route)
 

@@ -1174,3 +1174,82 @@ async def test_return_path_repair_result_is_logged_by_routing(dev, caplog):
     with caplog.at_level(logging.DEBUG, logger="zigpy.routing"):
         await dev._routing._repair_return_path()
     assert "got no answer" in caplog.text
+
+
+def test_route_discovery_allowed_for_recently_heard_device(dev):
+    dev.last_seen = datetime.now(UTC)
+    assert dev._routing.route_discovery_allowed()
+    assert dev._routing.route_discovery_allowed()
+
+
+def test_route_discovery_rationed_for_silent_device(dev, caplog):
+    """An always-on device that stays silent gets one search per interval."""
+    routing = dev._routing
+    now = datetime.now(UTC)
+    dev.last_seen = now - zigpy.routing.SILENT_DEVICE_AFTER - timedelta(minutes=1)
+
+    with caplog.at_level(logging.DEBUG, logger="zigpy.routing"):
+        assert routing.route_discovery_allowed(now)
+        assert not routing.route_discovery_allowed(now + timedelta(minutes=5))
+        assert not routing.route_discovery_allowed(now + timedelta(hours=5))
+        assert routing.route_discovery_allowed(
+            now + zigpy.routing.SILENT_DISCOVERY_INTERVAL
+        )
+    assert caplog.text.count("no longer start") == 1
+
+    # Hearing the device ends it
+    dev.last_seen = now + timedelta(hours=7)
+    assert routing.route_discovery_allowed(now + timedelta(hours=7))
+    assert routing.route_discovery_allowed(now + timedelta(hours=7))
+
+
+def test_route_discovery_for_sleepy_device_rationed_after_a_day(dev):
+    """A battery device is quiet for hours by design: only a day of silence
+    counts."""
+    dev.node_desc = make_node_desc(logical_type=zdo_t.LogicalType.EndDevice)
+    assert not dev.should_maintain_route
+    routing = dev._routing
+    now = datetime.now(UTC)
+
+    dev.last_seen = now - timedelta(hours=10)
+    assert routing.route_discovery_allowed(now)
+    assert routing.route_discovery_allowed(now)
+
+    dev.last_seen = now - timedelta(hours=25)
+    assert routing.route_discovery_allowed(now)
+    assert not routing.route_discovery_allowed(now + timedelta(minutes=1))
+
+
+async def test_silent_device_is_sent_to_without_route_discovery(dev):
+    routing = dev._routing
+    dev.last_seen = datetime.now(UTC) - timedelta(hours=3)
+    routing.last_silent_discovery = datetime.now(UTC)
+
+    async def options(route):
+        dev.application.send_packet.reset_mock()
+        await dev.request(
+            0x0000,
+            zdo_t.ZDOCmd.IEEE_addr_req,
+            0,
+            0,
+            0x40,
+            b"\x40\x34\x12\x00\x00",
+            expect_reply=False,
+            ping=True,
+            route=route,
+            retries=0,
+        )
+        return dev.application.send_packet.mock_calls[0].args[0].tx_options
+
+    assert t.TransmitOptions.NO_ROUTE_DISCOVERY in await options(
+        routing.automatic_route
+    )
+    # A direct send never searches anyway
+    assert t.TransmitOptions.NO_ROUTE_DISCOVERY not in await options(
+        routing.direct_route
+    )
+
+    dev.last_seen = datetime.now(UTC)
+    assert t.TransmitOptions.NO_ROUTE_DISCOVERY not in await options(
+        routing.automatic_route
+    )
